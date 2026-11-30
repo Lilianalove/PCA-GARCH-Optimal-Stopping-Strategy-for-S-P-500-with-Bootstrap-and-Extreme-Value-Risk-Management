@@ -1,0 +1,1342 @@
+---
+title: "RMSC4002_Project_F"
+author: "1155212207 Ng Kwun Tat"
+date: "2026-11-30"
+output: html_document
+---
+# Version 9 (Remove Stop-loss & Keep the directional crossover condition)
+```{r}
+library(tidyquant)
+library(tseries)
+library(TTR)
+library(xts)
+library(PerformanceAnalytics)
+library(ggplot2)
+
+# =========================================================================
+# 1. Vectorized Optimal Stopping Solver (Exact FDA Book Formulation)
+# =========================================================================
+
+get_gaver_weights <- function(n = 8) {
+  v <- numeric(n)
+  for (i in 1:n) {
+    k_min <- floor((i + 1) / 2)
+    k_max <- min(i, n / 2)
+    sum_k <- 0
+    for (k in k_min:k_max) {
+      sum_k <- sum_k + (k^(n / 2) * factorial(2 * k)) /
+        (factorial(n / 2 - k) * factorial(k) * factorial(k - 1) *
+         factorial(i - k) * factorial(2 * k - i))
+    }
+    v[i] <- ((-1)^(n / 2 + i)) * sum_k
+  }
+  v
+}
+GAVER_V <- get_gaver_weights(n = 8)
+
+phi_func_vec <- function(t_vec, lambda, eps, slide_literal = FALSE, v = GAVER_V) {
+  sgn <- if (slide_literal) 1 else -1
+  
+  exp_arg1  <- sgn * ((eps - lambda * t_vec)^2) / (2 * t_vec)
+  exp_part1 <- ifelse(exp_arg1 > 700, Inf, (2 / sqrt(2 * pi * t_vec)) * exp(pmin(exp_arg1, 700)))
+  
+  log_p1    <- 2 * lambda * eps + pnorm(-(eps + lambda * t_vec) / sqrt(t_vec), log.p = TRUE)
+  phi_part1 <- ifelse(!is.finite(log_p1), 0,
+               ifelse(log_p1 > 700, Inf, 2 * lambda * exp(pmin(log_p1, 700))))
+  term1     <- exp_part1 - phi_part1
+  
+  exp_arg2  <- sgn * (lambda^2 * t_vec) / 2
+  exp_part2 <- ifelse(exp_arg2 > 700, Inf, (2 / sqrt(2 * pi * t_vec)) * exp(pmin(exp_arg2, 700)))
+  phi_part2 <- 2 * lambda * pnorm(-lambda * sqrt(t_vec))
+  term2     <- exp_part2 - phi_part2
+  
+  eta_vec <- term1 - term2
+  
+  ln2       <- log(2)
+  s_mat     <- outer(t_vec, seq_along(v), function(t, i) (i * ln2) / t)
+  sqrt_disc <- sqrt(lambda^2 + 2 * s_mat)
+  a1        <- lambda - sqrt_disc
+  a2        <- lambda + sqrt_disc
+  num       <- 2 * (exp((2 * a1 - a2) * eps) - exp((2 * lambda - a2) * eps))
+  den       <- a2 * exp((a1 - a2) * eps) - a1
+  gamma_vec <- (ln2 / t_vec) * as.vector((num / den) %*% v)
+  
+  as.numeric(eta_vec - gamma_vec)
+}
+
+# Root classification on calendar time t = T - tau:
+#   0 roots -> None (no action period)
+#   1 root  -> [t_star, T]
+#   2 roots -> [0, t_small] U [t_big, T]
+solve_action_period_fast <- function(lambda, eps, T_horizon = 5, n_grid = 150, slide_literal = FALSE) {
+  if (!is.finite(lambda) || !is.finite(eps) || eps <= 0) {
+    return(list(case = "none", t_stars = numeric(0), T_horizon = T_horizon, label = "None"))
+  }
+  
+  t_grid   <- seq(1e-3, T_horizon, length.out = n_grid)
+  phi_vals <- phi_func_vec(t_grid, lambda, eps, slide_literal)
+  
+  valid_idx <- which(is.finite(phi_vals))
+  if (length(valid_idx) < 2) {
+    return(list(case = "none", t_stars = numeric(0), T_horizon = T_horizon, label = "None"))
+  }
+  
+  t_grid   <- t_grid[valid_idx]
+  phi_vals <- phi_vals[valid_idx]
+  
+  cross_idx <- which(head(phi_vals, -1) * tail(phi_vals, -1) <= 0)
+  if (length(cross_idx) == 0) {
+    return(list(case = "none", t_stars = numeric(0), T_horizon = T_horizon, label = "None"))
+  }
+  
+  roots <- numeric(0)
+  for (i in cross_idx) {
+    r <- tryCatch(
+      uniroot(function(t) phi_func_vec(t, lambda, eps, slide_literal),
+              interval = c(t_grid[i], t_grid[i + 1]))$root,
+      error = function(e) NA_real_
+    )
+    if (!is.na(r)) roots <- c(roots, r)
+  }
+  
+  if (length(roots) == 0) {
+    return(list(case = "none", t_stars = numeric(0), T_horizon = T_horizon, label = "None"))
+  }
+  
+  # Merge near-duplicate roots so 1 root is never split into 2
+  roots   <- sort(roots)
+  roots   <- roots[c(TRUE, diff(roots) > 1e-2)]
+  t_stars <- sort(T_horizon - roots)
+  
+  if (length(t_stars) == 1) {
+    list(
+      case      = "one_root",
+      t_stars   = t_stars,
+      T_horizon = T_horizon,
+      label     = paste0("[", round(t_stars[1], 3), ", ", T_horizon, "]")
+    )
+  } else {
+    t_small <- min(t_stars)
+    t_big   <- max(t_stars)
+    list(
+      case      = "two_roots",
+      t_stars   = c(t_small, t_big),
+      T_horizon = T_horizon,
+      label     = paste0("[0, ", round(t_small, 3), "] U [", round(t_big, 3), ", ", T_horizon, "]")
+    )
+  }
+}
+
+is_in_action_period <- function(day_k, ap_info) {
+  T_max <- ap_info$T_horizon
+  if (ap_info$case == "none") {
+    FALSE
+  } else if (ap_info$case == "one_root") {
+    day_k >= ap_info$t_stars[1] && day_k <= T_max
+  } else {
+    (day_k >= 0 && day_k <= ap_info$t_stars[1]) ||
+      (day_k >= ap_info$t_stars[2] && day_k <= T_max)
+  }
+}
+
+# Estimate drift (geo_mu + sup/neu/inf), 60-day GARCH(1,1), Kelly & Modified Goodness Index
+estimate_stock_params <- function(price_60) {
+  if (length(price_60) < 60 || any(!is.finite(price_60)) || sd(price_60) < 1e-6) {
+    return(NULL)
+  }
+  
+  price <- tail(price_60, 15)
+  r1 <- max(1 + tail(price, 1),    1e-6)
+  r2 <- max(1 + tail(price, 2)[1], 1e-6)
+  r3 <- max(1 + tail(price, 3)[1], 1e-6)
+  geo_mu <- (r1^0.8) * (r2^0.1) * (r3^0.1) - 1
+  
+  pos_r <- price[price > 0]
+  neg_r <- price[price < 0]
+  sigma_pos <- if (length(pos_r) >= 2) sd(pos_r) else sd(price)
+  sigma_neg <- if (length(neg_r) >= 2) sd(neg_r) else sd(price)
+  
+  candidates <- c(geo_mu + sigma_pos / 2, geo_mu, geo_mu - sigma_neg / 2)
+  u_t        <- tail(price, 1)
+  est_mu     <- candidates[which.min(abs(candidates - u_t))]
+  
+  sigma_t <- tryCatch({
+    suppressWarnings({
+      fit <- garch(price_60, order = c(1, 1), trace = FALSE)
+      val <- as.numeric(tail(na.omit(fit$fitted.values[, 1]), 1))[1]
+      if (!is.finite(val) || val <= 1e-4) NA_real_ else val
+    })
+  }, error = function(e) NA_real_)
+  
+  if (is.na(sigma_t)) sigma_t <- sd(price_60)
+  if (!is.finite(sigma_t) || sigma_t <= 1e-5) return(NULL)
+  
+  org_k  <- est_mu / (sigma_t^2)
+  mod_gi <- (est_mu - (sigma_t^2) / 2) / sigma_t
+  
+  list(est_mu = est_mu, sigma_t = sigma_t, org_k = org_k, mod_gi = mod_gi)
+}
+
+# =========================================================================
+# 2. Strategy Configuration
+# =========================================================================
+
+bt_start        <- "2020-06-01"     # Backtest start date (starts strictly in CASH)
+bt_end          <- "2026-06-01"     # Backtest end date
+
+# Optimal Stopping & Barrier Parameters
+p               <- 0.92             # Selling barrier p in (0, 1)
+q               <- 1.01             # Buying barrier q > 1
+T_horizon       <- 5L               # Fixed 5-day optimal stopping horizon
+n_lookback      <- 10L               # Fixed 5-day rolling max/min lookback
+pca_lookback    <- 63L              # 3-month (~63 trading days) lookback for quarterly PCA
+flip_buy_lambda <- TRUE             # Dual symmetry for buying problem
+slide_literal   <- FALSE
+
+# Universe Size & Local Cache
+# Set max_stocks = NULL to run ALL ~500 S&P 500 stocks; use 100 for faster testing
+max_stocks      <- 100
+use_local_cache <- TRUE
+cache_file      <- paste0("sp500_stocks_cache_", ifelse(is.null(max_stocks), "ALL", max_stocks), ".rds")
+
+# =========================================================================
+# 3. Download S&P 500 Benchmark & Individual S&P 500 Constituents
+# =========================================================================
+
+data_start <- as.character(as.Date(bt_start) - 180)
+
+cat("Downloading S&P 500 benchmark (^GSPC)...\n")
+sp500_bm <- tq_get("^GSPC", get = "stock.prices", from = data_start, to = bt_end)
+sp500_bm <- sp500_bm[order(sp500_bm$date), ]
+sp500_bm <- sp500_bm[!is.na(sp500_bm$close) & sp500_bm$close > 0, ]
+sp500_bm$simple_ret <- c(NA, diff(sp500_bm$close) / head(sp500_bm$close, -1))
+
+master_dates <- sp500_bm$date
+n_dates      <- length(master_dates)
+start_idx    <- which(master_dates >= as.Date(bt_start))[1]
+
+if (is.na(start_idx) || start_idx <= max(pca_lookback, 65)) {
+  stop("Insufficient warm-up data before bt_start.")
+}
+
+load_or_download_universe <- function() {
+  if (use_local_cache && file.exists(cache_file)) {
+    cached <- readRDS(cache_file)
+    if (identical(cached$data_start, data_start) && identical(cached$bt_end, bt_end) &&
+        identical(cached$n_lookback, n_lookback)) {
+      cat("Loaded cached S&P 500 stock matrices from:", cache_file, "\n")
+      return(cached)
+    }
+  }
+  
+  cat("Fetching S&P 500 constituent list via tidyquant...\n")
+  sp500_tbl <- tq_index("SP500")
+  if ("weight" %in% names(sp500_tbl)) {
+    sp500_tbl <- sp500_tbl[order(-sp500_tbl$weight), ]
+  }
+  
+  raw_tickers <- unique(sp500_tbl$symbol)
+  raw_tickers <- raw_tickers[!is.na(raw_tickers) & nzchar(raw_tickers) & raw_tickers != "-"]
+  tickers     <- gsub("\\.", "-", raw_tickers)
+  
+  if (!is.null(max_stocks) && length(tickers) > max_stocks) {
+    tickers <- tickers[1:max_stocks]
+  }
+  
+  cat("Downloading", length(tickers), "S&P 500 stocks (split/dividend adjusted OHLC)...\n")
+  
+  close_list <- list()
+  lret_list  <- list()
+  sret_list  <- list()
+  M_list     <- list()
+  m_list     <- list()
+  
+  for (i in seq_along(tickers)) {
+    tk <- tickers[i]
+    if (i %% 25 == 0 || i == length(tickers)) {
+      cat(sprintf("  Downloaded %d / %d stocks...\n", i, length(tickers)))
+    }
+    
+    st <- tryCatch(
+      suppressWarnings(tq_get(tk, get = "stock.prices", from = data_start, to = bt_end)),
+      error = function(e) NULL
+    )
+    if (is.null(st) || !is.data.frame(st) || nrow(st) < 80) next
+    
+    st <- st[order(st$date), ]
+    st <- st[!is.na(st$high) & !is.na(st$low) & !is.na(st$close) & !is.na(st$adjusted) &
+             st$close > 0 & st$adjusted > 0, ]
+    if (nrow(st) < 80) next
+    
+    adj_ratio <- st$adjusted / st$close
+    adj_high  <- st$high * adj_ratio
+    adj_low   <- st$low  * adj_ratio
+    adj_close <- st$adjusted
+    
+    log_r  <- c(NA_real_, diff(log(adj_close)))
+    simp_r <- c(NA_real_, diff(adj_close) / head(adj_close, -1))
+    M_vec  <- runMax(adj_high, n = n_lookback)
+    m_vec  <- runMin(adj_low,  n = n_lookback)
+    
+    idx_map <- match(st$date, master_dates)
+    ok      <- !is.na(idx_map)
+    if (sum(ok) < 80) next
+    
+    c_col <- rep(NA_real_, n_dates); c_col[idx_map[ok]] <- adj_close[ok]
+    l_col <- rep(NA_real_, n_dates); l_col[idx_map[ok]] <- log_r[ok]
+    s_col <- rep(NA_real_, n_dates); s_col[idx_map[ok]] <- simp_r[ok]
+    M_col <- rep(NA_real_, n_dates); M_col[idx_map[ok]] <- M_vec[ok]
+    m_col <- rep(NA_real_, n_dates); m_col[idx_map[ok]] <- m_vec[ok]
+    
+    close_list[[tk]] <- c_col
+    lret_list[[tk]]  <- l_col
+    sret_list[[tk]]  <- s_col
+    M_list[[tk]]     <- M_col
+    m_list[[tk]]     <- m_col
+  }
+  
+  valid_tickers <- names(close_list)
+  if (length(valid_tickers) < 5) stop("Too few valid stocks downloaded.")
+  
+  res_obj <- list(
+    data_start = data_start,
+    bt_end     = bt_end,
+    n_lookback = n_lookback,
+    tickers    = valid_tickers,
+    close_mat  = do.call(cbind, close_list),
+    lret_mat   = do.call(cbind, lret_list),
+    sret_mat   = do.call(cbind, sret_list),
+    M_mat      = do.call(cbind, M_list),
+    m_mat      = do.call(cbind, m_list)
+  )
+  
+  if (use_local_cache) {
+    saveRDS(res_obj, cache_file)
+    cat("Saved stock universe cache to:", cache_file, "\n")
+  }
+  res_obj
+}
+
+univ      <- load_or_download_universe()
+tickers   <- univ$tickers
+close_mat <- univ$close_mat
+lret_mat  <- univ$lret_mat
+sret_mat  <- univ$sret_mat
+sell_mat  <- p * univ$M_mat
+buy_mat   <- q * univ$m_mat
+
+cat("Active S&P 500 stock universe size:", length(tickers), "stocks.\n")
+
+# =========================================================================
+# 4. Quarterly (3-Month) PCA First-Loading Priority Helper
+# =========================================================================
+
+compute_quarterly_pca_order <- function(lret_mat, current_idx, lookback = 63L) {
+  sub_mat <- lret_mat[(current_idx - lookback):(current_idx - 1L), , drop = FALSE]
+  col_ok  <- apply(sub_mat, 2, function(x) all(is.finite(x)) && sd(x) > 1e-6)
+  sub_mat <- sub_mat[, col_ok, drop = FALSE]
+  
+  if (ncol(sub_mat) < 2) {
+    return(list(order = colnames(sub_mat), loadings = setNames(rep(1, ncol(sub_mat)), colnames(sub_mat))))
+  }
+  
+  pca_fit <- prcomp(sub_mat, center = TRUE, scale. = TRUE)
+  pc1     <- pca_fit$rotation[, 1]
+  
+  # Align eigenvector sign so PC1 correlates positively with equal-weight market return
+  mkt_proxy <- rowMeans(sub_mat)
+  if (cor(pca_fit$x[, 1], mkt_proxy) < 0) {
+    pc1 <- -pc1
+  }
+  
+  pc1_sorted <- sort(pc1, decreasing = TRUE)
+  list(order = names(pc1_sorted), loadings = pc1_sorted)
+}
+
+get_quarter_id <- function(dt) {
+  paste0(format(dt, "%Y"), "-Q", ceiling(as.numeric(format(dt, "%m")) / 3))
+}
+
+# =========================================================================
+# 5. Walk-Forward Backtest (PCA Priority + Directional Crossovers Only)
+# =========================================================================
+
+n_bt_days    <- n_dates - start_idx + 1L
+strat_ret    <- numeric(n_bt_days)
+bh_ret       <- sp500_bm$simple_ret[start_idx:n_dates]
+pos_held_vec <- integer(n_bt_days)
+held_tk_vec  <- rep(NA_character_, n_bt_days)
+day_k_vec    <- integer(n_bt_days)
+
+# Lazy O(1) caches per (5-day block, ticker)
+param_cache <- new.env(hash = TRUE, parent = emptyenv())
+ap_cache    <- new.env(hash = TRUE, parent = emptyenv())
+
+get_cached_ap <- function(block_id, est_end, tk, side) {
+  ap_key <- paste(block_id, tk, side, sep = "_")
+  if (exists(ap_key, envir = ap_cache, inherits = FALSE)) {
+    return(get(ap_key, envir = ap_cache, inherits = FALSE))
+  }
+  
+  p_key <- paste(block_id, tk, sep = "_")
+  if (exists(p_key, envir = param_cache, inherits = FALSE)) {
+    pars <- get(p_key, envir = param_cache, inherits = FALSE)
+  } else {
+    price_60 <- lret_mat[(est_end - 59L):est_end, tk]
+    pars     <- estimate_stock_params(price_60)
+    assign(p_key, pars, envir = param_cache)
+  }
+  
+  if (is.null(pars)) {
+    ap <- list(case = "none", t_stars = numeric(0), T_horizon = T_horizon, label = "None")
+  } else if (side == "sell") {
+    e_s <- -log(p) / pars$sigma_t
+    ap  <- solve_action_period_fast(pars$mod_gi, e_s, T_horizon, slide_literal = slide_literal)
+  } else {
+    e_b        <- log(q) / pars$sigma_t
+    lambda_buy <- if (flip_buy_lambda) -pars$mod_gi else pars$mod_gi
+    ap         <- solve_action_period_fast(lambda_buy, e_b, T_horizon, slide_literal = slide_literal)
+  }
+  
+  assign(ap_key, ap, envir = ap_cache)
+  ap
+}
+
+held_ticker  <- NA_character_  # Strictly start in CASH (wait for first valid BUY)
+current_qtr  <- ""
+pca_info     <- NULL
+
+tx_records   <- list()
+tx_count     <- 0L
+block_starts <- seq(start_idx, n_dates, by = T_horizon)
+
+cat("\nRunning walk-forward backtest (", as.character(master_dates[start_idx]), "to",
+    as.character(master_dates[n_dates]), "| No Stop-Loss | Directional Crossovers Only)...\n")
+
+for (b_idx in seq_along(block_starts)) {
+  b_start <- block_starts[b_idx]
+  b_end   <- min(b_start + T_horizon - 1L, n_dates)
+  est_end <- b_start - 1L
+  
+  for (idx in b_start:b_end) {
+    k_local <- idx - start_idx + 1L
+    day_k   <- idx - b_start + 1L
+    qtr_now <- get_quarter_id(master_dates[idx])
+    
+    # Recompute PCA PC1 loading priority every 3 months (calendar quarter)
+    if (qtr_now != current_qtr) {
+      current_qtr <- qtr_now
+      pca_info    <- compute_quarterly_pca_order(lret_mat, idx, lookback = pca_lookback)
+    }
+    
+    day_k_vec[k_local]   <- day_k
+    held_tk_vec[k_local] <- held_ticker
+    
+    # 1. Realize Day idx Return Based Strictly on Position Held Entering Day idx
+    if (is.na(held_ticker)) {
+      pos_held_vec[k_local] <- 0L
+      strat_ret[k_local]    <- 0.0
+    } else {
+      pos_held_vec[k_local] <- 1L
+      r_day                 <- sret_mat[idx, held_ticker]
+      strat_ret[k_local]    <- if (is.finite(r_day)) r_day else 0.0
+    }
+    
+    # 2. Evaluate End-of-Day Directional Crossover Optimal Stopping Rules
+    if (!is.na(held_ticker)) {
+      # --- HOLDING ONE STOCK: Sell ONLY on downward directional crossover inside selling action period ---
+      tk      <- held_ticker
+      px_prev <- close_mat[idx - 1L, tk]
+      px_now  <- close_mat[idx, tk]
+      s_prev  <- sell_mat[idx - 1L, tk]
+      s_now   <- sell_mat[idx, tk]
+      
+      crossed_down <- is.finite(px_prev) && is.finite(px_now) &&
+                      is.finite(s_prev)  && is.finite(s_now) &&
+                      (px_prev > s_prev) && (px_now <= s_now)
+      
+      if (crossed_down) {
+        sell_ap <- get_cached_ap(b_idx, est_end, tk, "sell")
+        if (is_in_action_period(day_k, sell_ap)) {
+          rk <- match(tk, pca_info$order)
+          ld <- if (!is.na(rk)) unname(pca_info$loadings[tk]) else NA_real_
+          
+          tx_count <- tx_count + 1L
+          tx_records[[tx_count]] <- list(
+            k_local         = k_local,
+            idx             = idx,
+            ticker          = tk,
+            action          = "SELL",
+            quarter         = current_qtr,
+            pca_rank        = rk,
+            pc1_load        = ld,
+            day_k           = day_k,
+            prev_close      = px_prev,
+            prev_bar        = s_prev,
+            close           = px_now,
+            bar             = s_now,
+            root_case       = sell_ap$case,
+            ap_label        = sell_ap$label,
+            crossed_barrier = TRUE,
+            in_action       = TRUE
+          )
+          held_ticker <- NA_character_
+        }
+      }
+      
+    } else {
+      # --- HOLDING CASH: Scan ALL stocks in quarterly PC1 order; Buy ONLY on upward directional crossover ---
+      for (rk in seq_along(pca_info$order)) {
+        tk      <- pca_info$order[rk]
+        px_prev <- close_mat[idx - 1L, tk]
+        px_now  <- close_mat[idx, tk]
+        b_prev  <- buy_mat[idx - 1L, tk]
+        b_now   <- buy_mat[idx, tk]
+        
+        crossed_up <- is.finite(px_prev) && is.finite(px_now) &&
+                      is.finite(b_prev)  && is.finite(b_now) &&
+                      (px_prev < b_prev) && (px_now >= b_now)
+        
+        if (crossed_up) {
+          buy_ap <- get_cached_ap(b_idx, est_end, tk, "buy")
+          if (is_in_action_period(day_k, buy_ap)) {
+            tx_count <- tx_count + 1L
+            tx_records[[tx_count]] <- list(
+              k_local         = k_local,
+              idx             = idx,
+              ticker          = tk,
+              action          = "BUY",
+              quarter         = current_qtr,
+              pca_rank        = rk,
+              pc1_load        = unname(pca_info$loadings[tk]),
+              day_k           = day_k,
+              prev_close      = px_prev,
+              prev_bar        = b_prev,
+              close           = px_now,
+              bar             = b_now,
+              root_case       = buy_ap$case,
+              ap_label        = buy_ap$label,
+              crossed_barrier = TRUE,
+              in_action       = TRUE
+            )
+            held_ticker <- tk
+            break
+          }
+        }
+      }
+    }
+  }
+}
+
+# =========================================================================
+# 6. Cumulative Wealth (Baseline = 1.0000) & Transaction Record Table
+# =========================================================================
+
+bt_dates     <- master_dates[start_idx:n_dates]
+strat_wealth <- cumprod(1 + strat_ret)
+bh_wealth    <- cumprod(1 + bh_ret)
+base_date    <- master_dates[start_idx - 1L]
+
+wealth_plot_df <- data.frame(
+  date         = c(base_date, bt_dates),
+  strat_wealth = c(1.0, strat_wealth),
+  bh_wealth    = c(1.0, bh_wealth)
+)
+
+tx_rows <- list()
+
+tx_rows[[1]] <- data.frame(
+  Tx_No            = 0L,
+  Date             = as.character(base_date),
+  Ticker           = "CASH",
+  Action           = "START (CASH)",
+  PCA_Quarter      = NA_character_,
+  PCA_Rank         = NA_integer_,
+  PC1_Loading      = NA_real_,
+  Day_k            = NA_integer_,
+  Prev_Close       = NA_real_,
+  Prev_Barrier     = NA_real_,
+  Close            = NA_real_,
+  Barrier          = NA_real_,
+  Root_Case        = NA_character_,
+  Action_Period    = NA_character_,
+  Crossed_Barrier  = NA,
+  In_Action_Period = NA,
+  Trade_Return_Pct = NA_real_,
+  Strategy_Wealth  = 1.0000,
+  SP500_BH_Wealth  = 1.0000,
+  stringsAsFactors = FALSE
+)
+
+last_entry_px <- NA_real_
+
+for (k in seq_along(tx_records)) {
+  rec <- tx_records[[k]]
+  if (rec$action == "SELL") {
+    tr_ret        <- if (!is.na(last_entry_px)) (rec$close / last_entry_px - 1) * 100 else NA_real_
+    last_entry_px <- NA_real_
+  } else {
+    tr_ret        <- NA_real_
+    last_entry_px <- rec$close
+  }
+  
+  tx_rows[[k + 1L]] <- data.frame(
+    Tx_No            = k,
+    Date             = as.character(master_dates[rec$idx]),
+    Ticker           = rec$ticker,
+    Action           = rec$action,
+    PCA_Quarter      = rec$quarter,
+    PCA_Rank         = rec$pca_rank,
+    PC1_Loading      = round(rec$pc1_load, 4),
+    Day_k            = rec$day_k,
+    Prev_Close       = round(rec$prev_close, 2),
+    Prev_Barrier     = round(rec$prev_bar, 2),
+    Close            = round(rec$close, 2),
+    Barrier          = round(rec$bar, 2),
+    Root_Case        = rec$root_case,
+    Action_Period    = rec$ap_label,
+    Crossed_Barrier  = rec$crossed_barrier,
+    In_Action_Period = rec$in_action,
+    Trade_Return_Pct = round(tr_ret, 2),
+    Strategy_Wealth  = round(strat_wealth[rec$k_local], 4),
+    SP500_BH_Wealth  = round(bh_wealth[rec$k_local], 4),
+    stringsAsFactors = FALSE
+  )
+}
+
+end_px_open <- if (!is.na(held_ticker)) close_mat[n_dates, held_ticker] else NA_real_
+open_ret    <- if (!is.na(last_entry_px) && is.finite(end_px_open)) {
+  (end_px_open / last_entry_px - 1) * 100
+} else {
+  NA_real_
+}
+
+tx_rows[[length(tx_rows) + 1L]] <- data.frame(
+  Tx_No            = length(tx_records) + 1L,
+  Date             = as.character(master_dates[n_dates]),
+  Ticker           = ifelse(is.na(held_ticker), "CASH", held_ticker),
+  Action           = ifelse(is.na(held_ticker), "END (IN CASH)", "END (HOLD LONG)"),
+  PCA_Quarter      = current_qtr,
+  PCA_Rank         = if (!is.na(held_ticker)) match(held_ticker, pca_info$order) else NA_integer_,
+  PC1_Loading      = if (!is.na(held_ticker)) round(unname(pca_info$loadings[held_ticker]), 4) else NA_real_,
+  Day_k            = tail(day_k_vec, 1),
+  Prev_Close       = NA_real_,
+  Prev_Barrier     = NA_real_,
+  Close            = round(end_px_open, 2),
+  Barrier          = NA_real_,
+  Root_Case        = NA_character_,
+  Action_Period    = NA_character_,
+  Crossed_Barrier  = NA,
+  In_Action_Period = NA,
+  Trade_Return_Pct = round(open_ret, 2),
+  Strategy_Wealth  = round(tail(strat_wealth, 1), 4),
+  SP500_BH_Wealth  = round(tail(bh_wealth, 1), 4),
+  stringsAsFactors = FALSE
+)
+
+transaction_table <- do.call(rbind, tx_rows)
+
+cat("\n================================================================================\n")
+cat("TRADING TRANSACTION RECORD (PCA PRIORITY + DIRECTIONAL CROSSOVER ONLY)\n")
+cat("================================================================================\n")
+print(transaction_table, row.names = FALSE, max = 5000)
+
+# --- Strict Rule Audits ---
+tx_only <- transaction_table[transaction_table$Action %in% c("BUY", "SELL"), ]
+buy_tx  <- tx_only[tx_only$Action == "BUY", ]
+sell_tx <- tx_only[tx_only$Action == "SELL", ]
+
+if (nrow(tx_only) > 0) {
+  buy_ok  <- if (nrow(buy_tx)  > 0) all(buy_tx$Prev_Close < buy_tx$Prev_Barrier & buy_tx$Close >= buy_tx$Barrier & buy_tx$In_Action_Period) else TRUE
+  sell_ok <- if (nrow(sell_tx) > 0) all(sell_tx$Prev_Close > sell_tx$Prev_Barrier & sell_tx$Close <= sell_tx$Barrier & sell_tx$In_Action_Period) else TRUE
+  
+  closed_rets  <- sell_tx$Trade_Return_Pct
+  win_rate_str <- if (length(closed_rets) > 0) sprintf("%.2f%%", mean(closed_rets > 0, na.rm = TRUE) * 100) else "N/A"
+  
+  cat("\nAudit - All BUY trades are upward crossovers inside action period   :", buy_ok, "\n")
+  cat("Audit - All SELL trades are downward crossovers inside action period:", sell_ok, "\n")
+  cat("Entry - First action is BUY:", tx_only$Action[1] == "BUY",
+      "| First Stock:", tx_only$Ticker[1], "(PCA Rank", tx_only$PCA_Rank[1], ") on", tx_only$Date[1], "\n")
+  cat("Stats - BUY:", nrow(buy_tx), "| SELL:", nrow(sell_tx),
+      "| Unique Stocks:", length(unique(tx_only$Ticker)),
+      "| Closed Win Rate:", win_rate_str, "\n")
+}
+
+# Optional: export transaction table to CSV for slides
+# write.csv(transaction_table, "PCA_OS_Directional_Transactions.csv", row.names = FALSE)
+
+# =========================================================================
+# 7. Performance Summary Table (Strategy vs. Buy & Hold S&P 500)
+# =========================================================================
+
+ret_xts <- xts(
+  cbind(PCA_Optimal_Stopping = strat_ret, SP500_BuyHold = bh_ret),
+  order.by = bt_dates
+)
+
+get_perf <- function(r, wealth_vec, pos_vec, n_tx) {
+  ann_ret <- as.numeric(Return.annualized(r, scale = 252))
+  ann_vol <- as.numeric(StdDev.annualized(r, scale = 252))
+  max_dd  <- as.numeric(maxDrawdown(r))
+  sharpe  <- ifelse(is.finite(ann_vol) && ann_vol > 0,
+                    as.numeric(SharpeRatio.annualized(r, Rf = 0, scale = 252)), NA_real_)
+  c(
+    Final_Wealth_Base1 = tail(wealth_vec, 1),
+    Cumulative_Return  = tail(wealth_vec, 1) - 1,
+    Annualized_Return  = ann_ret,
+    Annualized_Vol     = ann_vol,
+    Sharpe_Ratio_Rf0   = sharpe,
+    Max_Drawdown       = max_dd,
+    Calmar_Ratio       = ifelse(is.finite(max_dd) && max_dd > 0, ann_ret / max_dd, NA_real_),
+    Time_In_Market     = mean(pos_vec),
+    Total_Transactions = n_tx
+  )
+}
+
+perf_summary <- rbind(
+  `PCA + Optimal Stopping` = get_perf(ret_xts$PCA_Optimal_Stopping, strat_wealth, pos_held_vec, nrow(tx_only)),
+  `Buy & Hold S&P 500`     = get_perf(ret_xts$SP500_BuyHold,        bh_wealth,    rep(1, n_bt_days), 0)
+)
+
+cat("\n================================================================================\n")
+cat("PERFORMANCE SUMMARY (", bt_start, "to", bt_end, "| Baseline = 1.0000)\n")
+cat("================================================================================\n")
+print(round(perf_summary, 4))
+
+# =========================================================================
+# 8. Graphs: (1) Wealth Graph, (2) Signal Graph, (3) Performance Graph
+# =========================================================================
+
+# --- Graph 1: Cumulative Wealth Graph (Base = 1.0) ---
+p_wealth <- ggplot(wealth_plot_df, aes(x = date)) +
+  geom_hline(yintercept = 1.0, linetype = "dashed", color = "gray50", linewidth = 0.6) +
+  geom_line(aes(y = strat_wealth, color = "PCA + Optimal Stopping"), linewidth = 0.95) +
+  geom_line(aes(y = bh_wealth,    color = "Buy & Hold S&P 500"),     linewidth = 0.85) +
+  scale_color_manual(values = c(
+    "PCA + Optimal Stopping" = "#1b9e77",
+    "Buy & Hold S&P 500"     = "#386cb0"
+  )) +
+  labs(
+    title    = "Cumulative Wealth Growth (Initial Wealth = 1.0, Start in Cash)",
+    subtitle = paste0("Quarterly PC1 Priority (Top ", length(tickers), " S&P 500) | p = ",
+                      p, ", q = ", q, ", T = ", T_horizon, ", Lookback = ", n_lookback),
+    x = NULL, y = "Cumulative Wealth (Base = 1.0)", color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+print(p_wealth)
+
+# --- Graph 2: Signal Graph (BUY & SELL Points Labeled by Stock Ticker) ---
+p_signals <- ggplot(wealth_plot_df, aes(x = date)) +
+  geom_line(aes(y = bh_wealth), color = "gray80", linewidth = 0.7, linetype = "dashed") +
+  geom_line(aes(y = strat_wealth), color = "#2c3e50", linewidth = 0.85) +
+  labs(
+    title    = "Trading Signal Graph: Upward Crossover BUY & Downward Crossover SELL",
+    subtitle = paste0("Solid = Strategy Wealth | Dashed = S&P 500 B&H | BUY: ", nrow(buy_tx),
+                      " | SELL: ", nrow(sell_tx)),
+    x = NULL, y = "Cumulative Wealth (Base = 1.0)"
+  ) +
+  theme_minimal(base_size = 12)
+
+if (nrow(tx_only) > 0) {
+  sig_df      <- tx_only
+  sig_df$Date <- as.Date(sig_df$Date)
+  buy_df      <- subset(sig_df, Action == "BUY")
+  sell_df     <- subset(sig_df, Action == "SELL")
+  
+  if (nrow(buy_df) > 0) {
+    p_signals <- p_signals +
+      geom_point(data = buy_df, aes(x = Date, y = Strategy_Wealth),
+                 color = "#1b9e77", fill = "#1b9e77", shape = 24, size = 2.8) +
+      geom_text(data = buy_df, aes(x = Date, y = Strategy_Wealth, label = Ticker),
+                vjust = 1.6, size = 2.5, color = "#1b9e77", fontface = "bold", check_overlap = TRUE)
+  }
+  if (nrow(sell_df) > 0) {
+    p_signals <- p_signals +
+      geom_point(data = sell_df, aes(x = Date, y = Strategy_Wealth),
+                 color = "#e74c3c", fill = "#e74c3c", shape = 25, size = 2.8) +
+      geom_text(data = sell_df, aes(x = Date, y = Strategy_Wealth, label = Ticker),
+                vjust = -0.8, size = 2.5, color = "#e74c3c", fontface = "bold", check_overlap = TRUE)
+  }
+}
+print(p_signals)
+
+# --- Graph 3: 3-Panel Performance Graph (Wealth Base = 1.0, Daily Returns, Drawdown) ---
+charts.PerformanceSummary(
+  ret_xts,
+  wealth.index = TRUE,
+  main         = paste0("Performance Comparison: PCA + Optimal Stopping (p=", p, ", q=", q, ") vs. S&P 500 B&H"),
+  colorset     = c("#1b9e77", "#386cb0"),
+  lwd          = 2
+)
+```
+
+
+
+
+
+# Bootstrap & EVT 
+```{r}
+library(boot)
+library(xts)
+library(PerformanceAnalytics)
+library(ggplot2)
+
+# Verify required objects from the finished strategy script exist
+stopifnot(exists("strat_ret"), exists("bh_ret"), exists("bt_dates"))
+
+set.seed(4002)
+
+# =========================================================================
+# PART A: PAIRED STATIONARY BLOCK BOOTSTRAP (Politis & Romano)
+# =========================================================================
+
+B_reps     <- 2000L   # Number of bootstrap replications
+mean_block <- 10      # Average block length in trading days (preserves vol clustering)
+
+ret_pair_mat <- cbind(strat = as.numeric(strat_ret), bh = as.numeric(bh_ret))
+n_obs        <- nrow(ret_pair_mat)
+
+calc_boot_stats <- function(mat) {
+  r_s <- mat[, 1]
+  r_b <- mat[, 2]
+  n   <- length(r_s)
+  
+  w_s <- cumprod(1 + r_s)
+  w_b <- cumprod(1 + r_b)
+  
+  fin_s <- tail(w_s, 1)
+  fin_b <- tail(w_b, 1)
+  
+  ann_s <- fin_s^(252 / n) - 1
+  ann_b <- fin_b^(252 / n) - 1
+  
+  vol_s <- sd(r_s) * sqrt(252)
+  vol_b <- sd(r_b) * sqrt(252)
+  
+  sr_s  <- if (vol_s > 0) ann_s / vol_s else 0
+  sr_b  <- if (vol_b > 0) ann_b / vol_b else 0
+  
+  mdd_s <- max(1 - w_s / cummax(w_s))
+  mdd_b <- max(1 - w_b / cummax(w_b))
+  
+  c(
+    Strat_Wealth = fin_s,
+    BH_Wealth    = fin_b,
+    Strat_AnnRet = ann_s,
+    BH_AnnRet    = ann_b,
+    Strat_Sharpe = sr_s,
+    BH_Sharpe    = sr_b,
+    Strat_MaxDD  = mdd_s,
+    BH_MaxDD     = mdd_b,
+    Diff_Sharpe  = sr_s - sr_b,
+    Diff_Wealth  = fin_s - fin_b
+  )
+}
+
+cat("\nRunning Paired Stationary Block Bootstrap (B =", B_reps, ", mean block =", mean_block, ")...\n")
+boot_res <- tsboot(
+  tseries   = ret_pair_mat,
+  statistic = calc_boot_stats,
+  R         = B_reps,
+  l         = mean_block,
+  sim       = "geom"
+)
+
+# Build 95% Percentile Confidence Interval Table
+stat_names <- names(boot_res$t0)
+boot_summary <- data.frame(
+  Metric   = stat_names,
+  Observed = as.numeric(boot_res$t0),
+  Boot_Mean= colMeans(boot_res$t, na.rm = TRUE),
+  CI_Low95 = apply(boot_res$t, 2, quantile, probs = 0.025, na.rm = TRUE),
+  CI_High95= apply(boot_res$t, 2, quantile, probs = 0.975, na.rm = TRUE),
+  row.names = NULL
+)
+boot_res <- tsboot(
+  tseries   = ret_pair_mat,
+  statistic = calc_boot_stats,
+  R         = B_reps,
+  l         = mean_block,
+  sim       = "geom"
+)
+colnames(boot_res$t) <- names(boot_res$t0)
+
+prob_beat_wealth <- mean(boot_res$t[, "Diff_Wealth"] > 0, na.rm = TRUE)
+prob_beat_sharpe <- mean(boot_res$t[, "Diff_Sharpe"] > 0, na.rm = TRUE)
+pval_sharpe      <- mean(boot_res$t[, "Diff_Sharpe"] <= 0, na.rm = TRUE)
+
+cat("\n================================================================================\n")
+cat("BOOTSTRAP PERFORMANCE UNCERTAINTY (95% CI | Stationary Block l =", mean_block, ")\n")
+cat("================================================================================\n")
+print(boot_summary, digits = 4, row.names = FALSE)
+cat(sprintf("\nP(Strategy Wealth > S&P 500 B&H) : %.2f%%\n", prob_beat_wealth * 100))
+cat(sprintf("P(Strategy Sharpe > S&P 500 B&H) : %.2f%% (One-sided p-value = %.4f)\n",
+            prob_beat_sharpe * 100, pval_sharpe))
+
+# Plot 1: Bootstrap Distribution of Paired Sharpe Ratio Difference
+boot_df <- data.frame(Diff_Sharpe = boot_res$t[, "Diff_Sharpe"])
+p_boot_sr <- ggplot(boot_df, aes(x = Diff_Sharpe)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 40, fill = "#3498db", alpha = 0.55, color = "white") +
+  geom_density(color = "#1f618d", linewidth = 0.9) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "#e74c3c", linewidth = 0.9) +
+  geom_vline(xintercept = boot_res$t0["Diff_Sharpe"], color = "#1b9e77", linewidth = 1.0) +
+  labs(
+    title    = "Bootstrap Distribution of Sharpe Ratio Difference (Strategy - S&P 500)",
+    subtitle = sprintf("Stationary Block Bootstrap (B = %d, l = %d) | Green = Observed | P(Diff > 0) = %.1f%%",
+                       B_reps, mean_block, prob_beat_sharpe * 100),
+    x = "Sharpe Ratio Difference (Strategy - S&P 500 B&H)", y = "Density"
+  ) +
+  theme_minimal(base_size = 12)
+print(p_boot_sr)
+
+# Plot 2: Bootstrap Wealth Path Fan Chart (500 Simulated Paths for Speed)
+n_fan     <- 500L
+p_geom    <- 1 / mean_block
+fan_mat   <- matrix(NA_real_, nrow = n_obs, ncol = n_fan)
+
+for (b in seq_len(n_fan)) {
+  idx_seq <- integer(n_obs)
+  pos_i   <- 1L
+  while (pos_i <= n_obs) {
+    st_pt <- sample.int(n_obs, 1L)
+    blen  <- rgeom(1L, prob = p_geom) + 1L
+    take  <- min(blen, n_obs - pos_i + 1L)
+    idx_seq[pos_i:(pos_i + take - 1L)] <- ((st_pt - 1L + seq_len(take) - 1L) %% n_obs) + 1L
+    pos_i <- pos_i + take
+  }
+  fan_mat[, b] <- cumprod(1 + strat_ret[idx_seq])
+}
+
+fan_df <- data.frame(
+  date     = bt_dates,
+  Observed = cumprod(1 + strat_ret),
+  BH       = cumprod(1 + bh_ret),
+  q05      = apply(fan_mat, 1, quantile, 0.05),
+  q25      = apply(fan_mat, 1, quantile, 0.25),
+  q50      = apply(fan_mat, 1, quantile, 0.50),
+  q75      = apply(fan_mat, 1, quantile, 0.75),
+  q95      = apply(fan_mat, 1, quantile, 0.95)
+)
+
+p_fan <- ggplot(fan_df, aes(x = date)) +
+  geom_ribbon(aes(ymin = q05, ymax = q95), fill = "#1b9e77", alpha = 0.15) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), fill = "#1b9e77", alpha = 0.28) +
+  geom_line(aes(y = q50,      color = "Bootstrap Median"), linewidth = 0.8, linetype = "dashed") +
+  geom_line(aes(y = Observed, color = "Observed Strategy"), linewidth = 0.95) +
+  geom_line(aes(y = BH,       color = "S&P 500 Buy & Hold"), linewidth = 0.85) +
+  scale_color_manual(values = c(
+    "Observed Strategy"  = "#1b9e77",
+    "Bootstrap Median"   = "#145a32",
+    "S&P 500 Buy & Hold" = "#386cb0"
+  )) +
+  labs(
+    title    = "Bootstrapped Wealth Path Fan Chart (5%-95% & 25%-75% Bands)",
+    subtitle = "Visualizes plausible strategy wealth dispersion under stationary block resampling",
+    x = NULL, y = "Cumulative Wealth (Base = 1.0)", color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+print(p_fan)
+
+# =========================================================================
+# PART B: EXTREME VALUE THEORY (POT-GPD) TAIL RISK ANALYSIS
+# =========================================================================
+
+# Exact GPD Maximum Likelihood Estimator (Self-contained, zero compilation risk)
+fit_gpd_mle <- function(exceedances) {
+  y <- exceedances[is.finite(exceedances) & exceedances > 0]
+  n <- length(y)
+  if (n < 15) stop("Too few exceedances (", n, ") to fit GPD reliably. Lower threshold u.")
+  
+  # Method-of-Moments initial guess
+  y_bar  <- mean(y)
+  y_var  <- var(y)
+  xi_0   <- max(min(0.5 * (1 - (y_bar^2) / y_var), 0.4), -0.3)
+  beta_0 <- max(0.5 * y_bar * (1 + (y_bar^2) / y_var), 1e-5)
+  
+  neg_ll <- function(par) {
+    xi   <- par[1]
+    beta <- exp(par[2])
+    if (xi <= -0.49 || xi >= 0.99) return(1e12)
+    if (abs(xi) < 1e-6) {
+      return(n * log(beta) + sum(y) / beta)
+    }
+    z <- 1 + (xi * y) / beta
+    if (any(z <= 0)) return(1e12)
+    n * log(beta) + (1 + 1 / xi) * sum(log(z))
+  }
+  
+  opt <- optim(c(xi_0, log(beta_0)), neg_ll, method = "Nelder-Mead",
+               control = list(maxit = 5000, reltol = 1e-10))
+  
+  list(
+    xi    = opt$par[1],
+    beta  = exp(opt$par[2]),
+    n_exc = n,
+    nll   = opt$value
+  )
+}
+
+# EVT POT-GPD VaR & Expected Shortfall (unconditional across all N days)
+calc_evt_risk <- function(returns_vec, active_tail_prob = 0.25, alphas = c(0.95, 0.99, 0.995)) {
+  losses <- -as.numeric(returns_vec)
+  N      <- length(losses)
+  
+  # Handle cash-day zero inflation: pick u > 0 from positive loss days
+  pos_losses <- losses[losses > 0]
+  u <- as.numeric(quantile(pos_losses, probs = 1 - active_tail_prob, names = FALSE))
+  
+  exc <- losses[losses > u] - u
+  N_u <- length(exc)
+  fit <- fit_gpd_mle(exc)
+  
+  xi   <- fit$xi
+  beta <- fit$beta
+  
+  # Kupiec POF test helper
+  kupiec_pval <- function(L, var_val, alpha) {
+    x  <- sum(L > var_val)
+    p0 <- 1 - alpha
+    ph <- x / length(L)
+    if (x == 0) {
+      lr <- -2 * (length(L) * log(1 - p0))
+    } else if (x == length(L)) {
+      lr <- -2 * (length(L) * log(p0))
+    } else {
+      ll0 <- (length(L) - x) * log(1 - p0) + x * log(p0)
+      ll1 <- (length(L) - x) * log(1 - ph) + x * log(ph)
+      lr  <- -2 * (ll0 - ll1)
+    }
+    list(breaches = x, breach_rate = ph, p_value = 1 - pchisq(lr, df = 1))
+  }
+  
+  mu_L <- mean(losses)
+  sd_L <- sd(losses)
+  
+  rows <- lapply(alphas, function(a) {
+    # 1. EVT GPD VaR & ES
+    ratio <- (N / N_u) * (1 - a)
+    if (abs(xi) < 1e-6) {
+      var_evt <- u - beta * log(ratio)
+      es_evt  <- var_evt + beta
+    } else {
+      var_evt <- u + (beta / xi) * (ratio^(-xi) - 1)
+      es_evt  <- if (xi < 1) (var_evt / (1 - xi)) + (beta - xi * u) / (1 - xi) else Inf
+    }
+    
+    # 2. Normal (Gaussian) VaR & ES
+    z_a      <- qnorm(a)
+    var_norm <- mu_L + sd_L * z_a
+    es_norm  <- mu_L + sd_L * (dnorm(z_a) / (1 - a))
+    
+    # 3. Historical Empirical VaR & ES
+    var_hist <- as.numeric(quantile(losses, probs = a, names = FALSE))
+    es_hist  <- mean(losses[losses >= var_hist])
+    
+    kp_evt  <- kupiec_pval(losses, var_evt,  a)
+    kp_norm <- kupiec_pval(losses, var_norm, a)
+    
+    data.frame(
+      Conf_Level    = paste0(a * 100, "%"),
+      Normal_VaR    = var_norm,
+      Hist_VaR      = var_hist,
+      EVT_VaR       = var_evt,
+      Normal_ES     = es_norm,
+      Hist_ES       = es_hist,
+      EVT_ES        = es_evt,
+      Norm_Breaches = kp_norm$breaches,
+      EVT_Breaches  = kp_evt$breaches,
+      EVT_Kupiec_p  = kp_evt$p_value
+    )
+  })
+  
+  list(
+    u = u, N = N, N_u = N_u, xi = xi, beta = beta,
+    losses = losses, exceedances = exc,
+    table  = do.call(rbind, rows)
+  )
+}
+
+evt_strat <- calc_evt_risk(strat_ret, active_tail_prob = 0.25)
+evt_bh    <- calc_evt_risk(bh_ret,    active_tail_prob = 0.25)
+
+cat("\n================================================================================\n")
+cat("EVT (POT-GPD) PARAMETERS & TAIL RISK COMPARISON (Daily Losses)\n")
+cat("================================================================================\n")
+cat(sprintf("Strategy GPD  : u = %.4f | N_u = %d / %d | Shape xi = %.4f | Scale beta = %.4f\n",
+            evt_strat$u, evt_strat$N_u, evt_strat$N, evt_strat$xi, evt_strat$beta))
+cat(sprintf("S&P 500 GPD   : u = %.4f | N_u = %d / %d | Shape xi = %.4f | Scale beta = %.4f\n\n",
+            evt_bh$u, evt_bh$N_u, evt_bh$N, evt_bh$xi, evt_bh$beta))
+
+cat("--- Strategy Tail Risk (Normal vs. Historical vs. EVT-GPD) ---\n")
+print(evt_strat$table, digits = 4, row.names = FALSE)
+
+cat("\n--- S&P 500 Buy & Hold Tail Risk (Normal vs. Historical vs. EVT-GPD) ---\n")
+print(evt_bh$table, digits = 4, row.names = FALSE)
+
+# Plot 3: EVT Diagnostic Panel — Mean Excess Plot & GPD QQ-Plot (Strategy)
+pos_L_strat <- sort(evt_strat$losses[evt_strat$losses > 0])
+u_seq       <- quantile(pos_L_strat, probs = seq(0.40, 0.92, length.out = 35))
+me_vals     <- vapply(u_seq, function(u_val) mean(pos_L_strat[pos_L_strat > u_val] - u_val), numeric(1))
+
+# GPD Theoretical vs. Empirical Quantiles for Exceedances
+exc_sorted <- sort(evt_strat$exceedances)
+p_emp      <- ppoints(length(exc_sorted))
+xi_s       <- evt_strat$xi
+beta_s     <- evt_strat$beta
+gpd_theo   <- if (abs(xi_s) < 1e-6) {
+  -beta_s * log(1 - p_emp)
+} else {
+  (beta_s / xi_s) * ((1 - p_emp)^(-xi_s) - 1)
+}
+
+par(mfrow = c(1, 2))
+plot(u_seq, me_vals, type = "b", pch = 19, col = "#2c3e50",
+     xlab = "Threshold u (Daily Loss)", ylab = "Mean Excess e(u)",
+     main = "Mean Excess Plot (Strategy Losses)")
+abline(v = evt_strat$u, col = "#e74c3c", lty = 2, lwd = 2)
+legend("topleft", legend = paste0("Chosen u = ", round(evt_strat$u, 4)),
+       col = "#e74c3c", lty = 2, lwd = 2, bty = "n")
+grid()
+
+plot(gpd_theo, exc_sorted, pch = 19, col = "#1b9e77",
+     xlab = "Theoretical GPD Quantiles", ylab = "Empirical Exceedances (L - u)",
+     main = sprintf("GPD QQ-Plot (xi = %.3f, beta = %.4f)", xi_s, beta_s))
+abline(0, 1, col = "#e74c3c", lty = 2, lwd = 2)
+grid()
+par(mfrow = c(1, 1))
+
+# =========================================================================
+# PART C: ACTIVE EVT RISK MANAGEMENT OVERLAY (Conditional Volatility + EVT-ES Cap)
+# =========================================================================
+
+# Calibrate standardized-residual GPD strictly on first 252 trading days (no look-ahead)
+calib_len   <- min(252L, floor(n_obs * 0.35))
+ewma_lambda <- 0.94
+
+# Strictly lagged EWMA daily volatility of the strategy (updated only on active days, carried over cash)
+sigma_hat <- numeric(n_obs)
+init_vol  <- sd(strat_ret[seq_len(min(30L, n_obs))])
+if (!is.finite(init_vol) || init_vol < 1e-4) init_vol <- 0.015
+var_curr  <- init_vol^2
+
+for (t in seq_len(n_obs)) {
+  sigma_hat[t] <- sqrt(var_curr) # Forecast for day t uses strictly information through t-1
+  if (strat_ret[t] != 0) {
+    var_curr <- ewma_lambda * var_curr + (1 - ewma_lambda) * (strat_ret[t]^2)
+  }
+}
+
+# Fit GPD to standardized active losses z_t = -r_t / sigma_hat_t inside calibration window
+z_calib     <- -(strat_ret[1:calib_len]) / sigma_hat[1:calib_len]
+z_pos_calib <- z_calib[z_calib > 0]
+u_z         <- as.numeric(quantile(z_pos_calib, probs = 0.70, names = FALSE))
+z_exc       <- z_calib[z_calib > u_z] - u_z
+gpd_z       <- fit_gpd_mle(z_exc)
+
+# Compute static 99% conditional EVT-ES multiplier for standardized active losses
+alpha_ctrl  <- 0.99
+n_act_cal   <- sum(strat_ret[1:calib_len] != 0)
+ratio_z     <- (n_act_cal / length(z_exc)) * (1 - alpha_ctrl)
+if (abs(gpd_z$xi) < 1e-6) {
+  var_z99 <- u_z - gpd_z$beta * log(ratio_z)
+  es_z99  <- var_z99 + gpd_z$beta
+} else {
+  var_z99 <- u_z + (gpd_z$beta / gpd_z$xi) * (ratio_z^(-gpd_z$xi) - 1)
+  es_z99  <- (var_z99 / (1 - gpd_z$xi)) + (gpd_z$beta - gpd_z$xi * u_z) / (1 - gpd_z$xi)
+}
+
+# Daily Conditional EVT 99% Expected Shortfall forecast & Dynamic Risk-Budget Weight
+cond_es99_daily <- sigma_hat * es_z99
+es_target       <- 0.035  # Daily 99% ES cap = 3.5% (comparable to S&P 500 tail risk)
+
+w_evt <- pmin(1.0, es_target / cond_es99_daily)
+w_evt[1:calib_len] <- 1.0 # Apply overlay strictly out-of-sample after calibration window
+
+strat_ret_evt <- w_evt * strat_ret
+
+# Compare Raw Strategy vs. EVT Risk-Managed Strategy vs. S&P 500 B&H (Post-Calibration OOS)
+oos_idx <- (calib_len + 1L):n_obs
+comp_xts <- xts(
+  cbind(
+    Raw_Strategy    = strat_ret[oos_idx],
+    EVT_Managed     = strat_ret_evt[oos_idx],
+    SP500_BuyHold   = bh_ret[oos_idx]
+  ),
+  order.by = bt_dates[oos_idx]
+)
+
+get_comp_row <- function(r) {
+  w       <- cumprod(1 + as.numeric(r))
+  ann_ret <- as.numeric(Return.annualized(r, scale = 252))
+  ann_vol <- as.numeric(StdDev.annualized(r, scale = 252))
+  max_dd  <- as.numeric(maxDrawdown(r))
+  c(
+    Final_Wealth_Base1 = tail(w, 1),
+    Annualized_Return  = ann_ret,
+    Annualized_Vol     = ann_vol,
+    Sharpe_Ratio_Rf0   = ann_ret / ann_vol,
+    Max_Drawdown       = max_dd,
+    Calmar_Ratio       = ann_ret / max_dd,
+    Worst_Day_Loss     = -min(as.numeric(r))
+  )
+}
+
+overlay_perf <- rbind(
+  `Raw PCA + Optimal Stopping`  = get_comp_row(comp_xts$Raw_Strategy),
+  `EVT-Managed (ES Cap 3.5%)`   = get_comp_row(comp_xts$EVT_Managed),
+  `Buy & Hold S&P 500`          = get_comp_row(comp_xts$SP500_BuyHold)
+)
+
+cat("\n================================================================================\n")
+cat("OUT-OF-SAMPLE EVT RISK-OVERLAY IMPACT (Post-Calibration Window)\n")
+cat("================================================================================\n")
+print(round(overlay_perf, 4))
+
+# Plot 4: Performance Comparison with EVT Risk-Managed Overlay
+charts.PerformanceSummary(
+  comp_xts,
+  wealth.index = TRUE,
+  main         = "Impact of Active EVT Expected Shortfall Overlay (Base = 1.0)",
+  colorset     = c("#1b9e77", "#d95f02", "#386cb0"),
+  lwd          = 2
+)
+
+```
+
+
+# Plotting for PPT 
+```{r}
+library(tidyquant)
+library(ggplot2)
+
+# =========================================================================
+# 1. Load 3-Month Log-Return Window (63 Trading Days)
+# =========================================================================
+
+pca_lookback <- 63L
+top_n_show   <- 15L          # Number of top-priority stocks to display on slide
+demo_end     <- "2026-11-27" # End date of the 3-month demonstration window
+cache_file   <- "sp500_stocks_cache_100.rds"
+
+if (file.exists(cache_file)) {
+  cat("Loading cached S&P 500 log-return matrix from:", cache_file, "\n")
+  univ    <- readRDS(cache_file)
+  lret_m  <- univ$lret_mat
+  n_tot   <- nrow(lret_m)
+  sub_mat <- lret_m[(n_tot - pca_lookback + 1L):n_tot, , drop = FALSE]
+  win_lbl <- paste0("Last ", pca_lookback, " Trading Days (Cached Universe: ", ncol(lret_m), " Stocks)")
+} else {
+  cat("Cache not found. Downloading 3-month window for Top 30 S&P 500 stocks...\n")
+  sp500_tbl <- tq_index("SP500")
+  if ("weight" %in% names(sp500_tbl)) sp500_tbl <- sp500_tbl[order(-sp500_tbl$weight), ]
+  tks <- gsub("\\.", "-", head(sp500_tbl$symbol[sp500_tbl$symbol != "-"], 30))
+  
+  start_dt <- as.character(as.Date(demo_end) - 110)
+  ret_list <- list()
+  for (tk in tks) {
+    st <- tryCatch(suppressWarnings(tq_get(tk, get = "stock.prices", from = start_dt, to = demo_end)),
+                   error = function(e) NULL)
+    if (!is.null(st) && nrow(st) > pca_lookback) {
+      st <- st[order(st$date), ]
+      lr <- diff(log(st$adjusted))
+      ret_list[[tk]] <- tail(lr, pca_lookback)
+    }
+  }
+  sub_mat <- do.call(cbind, ret_list)
+  win_lbl <- paste0("Last ", pca_lookback, " Trading Days ending ", demo_end)
+}
+
+# Keep stocks with complete finite returns and non-zero variance
+col_ok  <- apply(sub_mat, 2, function(x) all(is.finite(x)) && sd(x) > 1e-6)
+sub_mat <- sub_mat[, col_ok, drop = FALSE]
+
+# =========================================================================
+# 2. Run PCA & Align PC1 Sign to Market Direction
+# =========================================================================
+
+pca_fit <- prcomp(sub_mat, center = TRUE, scale. = TRUE)
+pc1     <- pca_fit$rotation[, 1]
+
+# Sign alignment: ensure PC1 correlates positively with equal-weight market return
+mkt_proxy <- rowMeans(sub_mat)
+if (cor(pca_fit$x[, 1], mkt_proxy) < 0) {
+  pc1 <- -pc1
+}
+
+pc1_sorted <- sort(pc1, decreasing = TRUE)
+var_exp    <- (pca_fit$sdev^2) / sum(pca_fit$sdev^2) * 100
+
+# =========================================================================
+# 3. Print Slide-Ready Top-15 Buy-Priority Table
+# =========================================================================
+
+top_df <- data.frame(
+  Buy_Priority_Rank = seq_len(min(top_n_show, length(pc1_sorted))),
+  Ticker            = names(pc1_sorted)[seq_len(min(top_n_show, length(pc1_sorted)))],
+  PC1_Loading       = round(as.numeric(pc1_sorted[seq_len(min(top_n_show, length(pc1_sorted)))]), 4),
+  stringsAsFactors  = FALSE
+)
+
+cat("\n============================================================\n")
+cat("QUARTERLY PC1 BUY-PRIORITY LIST (TOP", nrow(top_df), "STOCKS)\n")
+cat("Window:", win_lbl, "\n")
+cat(sprintf("PC1 Variance Explained: %.2f%% (across %d eligible stocks)\n", var_exp[1], ncol(sub_mat)))
+cat("============================================================\n")
+print(top_df, row.names = FALSE)
+
+# =========================================================================
+# 4. Slide Visual 1: PC1 Buy-Priority Queue (Horizontal Bar Chart)
+# =========================================================================
+
+top_df$Ticker <- factor(top_df$Ticker, levels = rev(top_df$Ticker))
+
+p_rank <- ggplot(top_df, aes(x = Ticker, y = PC1_Loading, fill = PC1_Loading)) +
+  geom_col(width = 0.72, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("#%d  (%.3f)", Buy_Priority_Rank, PC1_Loading)),
+            hjust = -0.1, size = 3.8, fontface = "bold", color = "#2c3e50") +
+  coord_flip() +
+  scale_fill_gradient(low = "#74c476", high = "#006d2c") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.22))) +
+  labs(
+    title    = paste0("Quarterly Buy-Priority Queue: Top ", nrow(top_df), " Stocks by PC1 Loading"),
+    subtitle = sprintf("%s | PC1 explains %.1f%% of cross-sectional variance", win_lbl, var_exp[1]),
+    x = NULL, y = "PC1 Loading (Market-Factor Sensitivity)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.text.y = element_text(face = "bold", size = 11)
+  )
+print(p_rank)
+
+# =========================================================================
+# 5. Slide Visual 2: Scree Plot (Why PC1 Dominates)
+# =========================================================================
+
+k_show   <- min(10L, length(var_exp))
+scree_df <- data.frame(
+  PC      = factor(paste0("PC", seq_len(k_show)), levels = paste0("PC", seq_len(k_show))),
+  Var_Pct = var_exp[seq_len(k_show)],
+  Is_PC1  = c("PC1 (Used)", rep("Other PCs", k_show - 1L))
+)
+
+p_scree <- ggplot(scree_df, aes(x = PC, y = Var_Pct, fill = Is_PC1)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = sprintf("%.1f%%", Var_Pct)), vjust = -0.4, size = 3.8, fontface = "bold") +
+  scale_fill_manual(values = c("PC1 (Used)" = "#1b9e77", "Other PCs" = "#bdc3c7")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    title    = "Scree Plot: Variance Explained by Principal Components",
+    subtitle = "PC1 captures the dominant common market factor across S&P 500 stocks",
+    x = "Principal Component", y = "Variance Explained (%)", fill = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title      = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+print(p_scree)
+```
+
